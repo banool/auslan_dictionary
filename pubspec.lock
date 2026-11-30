@@ -277,17 +277,17 @@ packages:
     dependency: "direct main"
     description:
       path: "."
-      ref: "2e6a3e876fe88d46fdbc79735bfe77f49c24d1fc"
-      resolved-ref: "2e6a3e876fe88d46fdbc79735bfe77f49c24d1fc"
+      ref: "1f68df2c7d07c0a1cd9212b61e897ebe20905e04"
+      resolved-ref: "1f68df2c7d07c0a1cd9212b61e897ebe20905e04"
       url: "https://github.com/banool/dictionarylib.git"
     source: git
-    version: "0.4.37"
+    version: "0.4.38"
   dictionarylib_test_support:
     dependency: "direct dev"
     description:
       path: dictionarylib_test_support
-      ref: "2e6a3e876fe88d46fdbc79735bfe77f49c24d1fc"
-      resolved-ref: "2e6a3e876fe88d46fdbc79735bfe77f49c24d1fc"
+      ref: "1f68df2c7d07c0a1cd9212b61e897ebe20905e04"
+      resolved-ref: "1f68df2c7d07c0a1cd9212b61e897ebe20905e04"
       url: "https://github.com/banool/dictionarylib.git"
     source: git
     version: "0.0.1"

@@ -13,6 +13,7 @@ import 'package:auslan_dictionary/root.dart';
 final DictAppTestConfig appTestConfig = DictAppTestConfig(
   setup: () => setup(),
   buildApp: (locale) => RootApp(startingLocale: locale),
+  bootstrapConfig: bootstrapConfig,
   navigateToEntryPage: app.navigateToEntryPage,
   // Auslan filters the flashcard pool by region; allow every region (and
   // unknown-region signs) so no seeded video is filtered out.

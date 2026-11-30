@@ -21,6 +21,22 @@ const String _kDebugDataBaseUrls = String.fromEnvironment(
   'DEBUG_DATA_BASE_URLS',
 );
 
+/// Parses the dictionary data file into entries.
+///
+/// Top-level and working from its argument alone, because the app runs it on
+/// a background isolate (see EntryLoader.backgroundEntriesParser), where every
+/// global is a fresh, unset copy: nothing here may read sharedPreferences,
+/// mediaBaseUrls or any other global. Media stays as the paths in the file;
+/// they are resolved against mediaBaseUrls when a video is opened.
+Set<MyEntry> parseEntriesData(String data) {
+  final raw = json.decode(data) as Map<String, dynamic>;
+  Set<MyEntry> entries = {};
+  for (final entry in raw["data"] as List<dynamic>) {
+    entries.add(MyEntry.fromJson(entry as Map<String, dynamic>));
+  }
+  return entries;
+}
+
 class MyEntryLoader extends EntryLoader {
   static const List<String> defaultBaseUrls = [
     'https://raw.githubusercontent.com/banool/auslan_dictionary/master/assets/data',
@@ -151,15 +167,10 @@ class MyEntryLoader extends EntryLoader {
   }
 
   @override
-  Set<MyEntry> loadEntriesInner(String data) {
-    final raw = json.decode(data) as Map<String, dynamic>;
-    Set<MyEntry> entries = {};
-    for (final entry in raw["data"] as List<dynamic>) {
-      entries.add(MyEntry.fromJson(entry as Map<String, dynamic>));
-    }
-    printAndLog("Loaded ${entries.length} entries");
-    return entries;
-  }
+  Set<MyEntry> loadEntriesInner(String data) => parseEntriesData(data);
+
+  @override
+  EntriesParser get backgroundEntriesParser => parseEntriesData;
 
   @override
   setEntriesGlobal(Set<Entry> entries) {
