@@ -3,7 +3,7 @@ description: Free video dictionary of Auslan signs
 
 publish_to: 'none'
 
-version: 2.3.9+1032
+version: 2.3.10+1033
 
 environment:
   sdk: '>=3.14.0 <4.0.0'
@@ -22,7 +22,7 @@ dependencies:
       url: https://github.com/banool/dictionarylib.git
       # NOTE: keep this ref and dictionarylib_test_support's ref (below, in
       # dev_dependencies) on the SAME commit when repinning.
-      ref: 1f68df2c7d07c0a1cd9212b61e897ebe20905e04
+      ref: 333643dd676a3086b7725f35c88f1831fafc54bf
   dolphinsr: ^4.0.0
   flutter_native_splash:
   go_router:
@@ -38,7 +38,7 @@ dev_dependencies:
   dictionarylib_test_support:
     git:
       url: https://github.com/banool/dictionarylib.git
-      ref: 1f68df2c7d07c0a1cd9212b61e897ebe20905e04
+      ref: 333643dd676a3086b7725f35c88f1831fafc54bf
       path: dictionarylib_test_support
   dependency_validator: ^5.0.5
   flutter_driver:
