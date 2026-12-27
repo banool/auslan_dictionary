@@ -3,7 +3,7 @@ description: Free video dictionary of Auslan signs
 
 publish_to: 'none'
 
-version: 2.3.12+1035
+version: 2.3.13+1036
 
 environment:
   sdk: '>=3.14.0 <4.0.0'

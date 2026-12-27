@@ -52,7 +52,7 @@ jobs:
           # Six tries about half a minute apart, so a blip does not cost a week.
           for attempt in 1 2 3 4 5 6; do
             if code=$(curl -sS -L -o /dev/null --connect-timeout 20 --max-time 60 \
-              -w '%{http_code}' https://www.auslan.org.au/); then
+              -w '%{http_code}' https://auslan.org.au/); then
               if [ "$code" = "200" ]; then
                 echo "Signbank answered with HTTP 200 on attempt $attempt."
                 exit 0
@@ -80,6 +80,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
 
       - name: Scrape Signbank (categories + a..z)
+        id: scrape
         working-directory: scripts
         # scrape.sh scrapes categories.json, walks a..z into all_letters.json,
         # then filters out videos that 404 on the media host
@@ -171,4 +172,6 @@ jobs:
 
             Check the diff for signs added, changed or removed. Opened by the
             **Scrape Signbank** workflow (`.github/workflows/scrape-signbank.yaml`).
+
+            ${{ steps.scrape.outputs.removed && format('**Entries removed because Signbank no longer has them:** {0}. Saved videos of a removed word stay in people''s lists but are hidden while the word is not in the data.', steps.scrape.outputs.removed) || 'No entries were removed.' }}
           labels: data_update

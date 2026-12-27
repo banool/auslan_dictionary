@@ -39,16 +39,18 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import unquote
+from urllib.parse import quote, unquote, urlparse
 
 from bs4 import BeautifulSoup
 
 from common import LOG, get_pages_html, strip_media_base
 from scrape_categories import describe_bad_response
 
-# SIGNBANK_SITE_ROOT points the scraper at a local stand-in for the site
+# The address Signbank serves from. http://www.auslan.org.au, which this used
+# until December 2026, redirects here, so every page cost an extra request or
+# two. SIGNBANK_SITE_ROOT points the scraper at a local stand-in for the site
 # (test_scrape_signbank.py); nothing else sets it.
-SITE_ROOT = os.environ.get("SIGNBANK_SITE_ROOT", "http://www.auslan.org.au")
+SITE_ROOT = os.environ.get("SIGNBANK_SITE_ROOT", "https://auslan.org.au")
 LETTER_PAGE_TEMPLATE = SITE_ROOT + "/dictionary/search/?query={letter}&page={page}"
 
 WORDS_PAGE_BASE = SITE_ROOT + "/dictionary/words/"
@@ -60,12 +62,18 @@ WORDS_PAGE_BASE = SITE_ROOT + "/dictionary/words/"
 BAD_PAGE_ATTEMPTS = 4
 BAD_PAGE_RETRY_DELAY = float(os.environ.get("SIGNBANK_BAD_PAGE_RETRY_DELAY", "5"))
 
-# More entries than this that are in the existing data under a letter but not
-# in Signbank's index for it means the index came back short (a missing results
-# page, a page count read wrong), not that Signbank dropped that many words:
-# its index did not change by one word between October and December 2026. The
-# letter fails, and incremental_scrape.sh tries it again.
-MAX_MISSING_FROM_INDEX_PER_LETTER = 10
+# An entry in the existing data that Signbank no longer has is removed (see
+# main). More than this many under one letter means something else is wrong (an
+# index that came back short, a site answering "not found" for pages it has),
+# not that Signbank dropped that many words: its index did not change by one
+# word between October and December 2026. The letter fails, and
+# incremental_scrape.sh tries it again.
+MAX_GONE_PER_LETTER = 10
+
+# More word pages than this under one letter that never parse means the site is
+# serving bad pages or its layout changed. The letter fails at once, since each
+# such page costs four fetches and half a minute of waiting.
+MAX_FAILED_PER_LETTER = 20
 
 
 # IMPORTANT:
@@ -179,6 +187,14 @@ async def get_word_page_urls(executor, letters=None) -> Tuple[List[str], int]:
         LETTER_PAGE_TEMPLATE.format(letter=letter, page=1) for letter in letters
     ]
     first_letter_pages_html = await get_index_pages(executor, first_letter_pages_urls)
+    for html in first_letter_pages_html:
+        if urlparse(html.url).netloc != urlparse(SITE_ROOT).netloc:
+            LOG.warning(
+                f"Signbank redirected {SITE_ROOT} to {urlparse(html.url).netloc}. "
+                f"Every page costs an extra request until SITE_ROOT is changed "
+                f"to match."
+            )
+            break
 
     # Count how many pages there are for each letter.
     letters_to_num_pages = {}
@@ -398,6 +414,41 @@ def parse_subpage(html, word_str) -> SubEntry:
     )
 
 
+async def scrape_word(executor, url, html, in_data: bool):
+    """
+    Parse a word's page, fetching it again when it comes back wrong.
+
+    Returns (outcome, entry, attempts, error). The outcome is "parsed" (entry
+    is set), "not_public" (Signbank answers "not found" for this word, see
+    is_not_public) or "failed" (the page never parsed).
+
+    A word that is not in the existing data and is not shown is not asked for
+    again: nothing of ours rides on it, and it is the same list every week. A
+    word that is in the data is: "not_public" for it means the entry gets
+    removed, so it takes every attempt agreeing.
+    """
+    always_not_public = True
+    for attempt in range(1, BAD_PAGE_ATTEMPTS + 1):
+        try:
+            return "parsed", await parse_information(executor, html), attempt, None
+        except Exception as e:
+            error = e
+        not_public = is_not_public(html)
+        always_not_public = always_not_public and not_public
+        if not_public and not in_data:
+            return "not_public", None, attempt, error
+        if attempt == BAD_PAGE_ATTEMPTS:
+            break
+        LOG.warning(
+            f"{url} came back "
+            + ('as "not found"' if not_public else f"wrong ({error})")
+            + f" on attempt {attempt}, fetching it again"
+        )
+        await asyncio.sleep(BAD_PAGE_RETRY_DELAY * attempt)
+        html = (await get_pages_html(executor, [url]))[0]
+    return ("not_public" if always_not_public else "failed"), None, attempt, error
+
+
 def get_existing_data(filename):
     with open(filename, "r") as f:
         existing_data = json.loads(f.read())
@@ -448,7 +499,8 @@ async def main():
     # Load up data from the existing file if given. We turn the data inside "data" into
     # a dict where the key is entry_in_english. The upside of this approach is we fail
     # to fetch some data it's okay, we're just building on top of the existing data. The
-    # downside is we might not remove something from the data that no longer exists.
+    # downside is that nothing leaves the data by not being seen, so entries Signbank
+    # no longer has are found and removed further down.
     if args.existing_file:
         existing_data = get_existing_data(args.existing_file)
         word_to_info = {d["entry_in_english"]: d for d in existing_data["data"]}
@@ -476,54 +528,69 @@ async def main():
     # Parse the information in each of the pages. Whatever cannot be parsed
     # keeps the entry it has in the existing data, so each kind is counted: a
     # run in which most pages failed would otherwise report "no new data".
+    words_in_data = set(word_to_info)
     entries_parsed = 0
     sub_entries_parsed = 0
     recovered = []
     not_public = []
     failed = []
-    for url, html in zip(urls, word_pages_html):
-        word = None
-        for attempt in range(1, BAD_PAGE_ATTEMPTS + 1):
-            try:
-                word = await parse_information(executor, html)
-                break
-            except Exception as e:
-                if is_not_public(html):
-                    LOG.debug(f"Signbank lists {url} but does not show it")
-                    not_public.append(word_from_url(url) or url)
-                    break
-                if attempt == BAD_PAGE_ATTEMPTS:
-                    diagnostics = ""
-                    if isinstance(e, BadWordPage):
-                        diagnostics = " " + describe_bad_response(
-                            e.response, f"word_{word_from_url(e.response.url)}"
-                        )
-                    LOG.warning(
-                        f"Failed to parse information for {url} in {attempt} "
-                        f"attempts: {e}.{diagnostics}"
-                    )
-                    failed.append({"url": url, "error": str(e)})
-                    break
-                LOG.warning(
-                    f"Failed to parse information for {url} (attempt "
-                    f"{attempt}): {e}, fetching it again"
-                )
-                await asyncio.sleep(BAD_PAGE_RETRY_DELAY * attempt)
-                html = (await get_pages_html(executor, [url]))[0]
-        if word is None:
-            continue
-        if attempt > 1:
-            recovered.append(url)
-        entries_parsed += 1
-        sub_entries_parsed += len(word.sub_entries)
-        word_dict = word.get_dict()
-        word_to_info.update(word_dict)
+    removed = []
+    unlisted_but_shown = []
 
-    # What the existing data holds that this scrape did not see. Entries are
-    # never removed here (a word Signbank has dropped stays until someone takes
-    # it out), so they are at least named.
+    def record(word_name, url, outcome, word, attempts, error):
+        """Count one word's outcome. Returns whether it parsed."""
+        nonlocal entries_parsed, sub_entries_parsed
+        if outcome == "parsed":
+            if attempts > 1:
+                recovered.append(url)
+            entries_parsed += 1
+            sub_entries_parsed += len(word.sub_entries)
+            word_to_info.update(word.get_dict())
+            return True
+        if outcome == "not_public":
+            if word_name in words_in_data:
+                removed.append(word_name)
+                if len(removed) > MAX_GONE_PER_LETTER:
+                    raise RuntimeError(
+                        f"More than {MAX_GONE_PER_LETTER} entries in the data "
+                        f"under {args.letters} are no longer on Signbank "
+                        f"({removed}). That many at once is not Signbank "
+                        f"dropping words; nothing is removed."
+                    )
+            else:
+                LOG.debug(f"Signbank lists {url} but does not show it")
+                not_public.append(word_name or url)
+            return False
+        diagnostics = ""
+        if isinstance(error, BadWordPage):
+            diagnostics = " " + describe_bad_response(
+                error.response, f"word_{word_from_url(error.response.url)}"
+            )
+        LOG.warning(
+            f"Failed to parse information for {url} in {attempts} attempts: "
+            f"{error}.{diagnostics}"
+        )
+        failed.append({"url": url, "error": str(error)})
+        if len(failed) > MAX_FAILED_PER_LETTER:
+            raise RuntimeError(
+                f"More than {MAX_FAILED_PER_LETTER} word pages under "
+                f"{args.letters} never parsed. Either Signbank is serving bad "
+                f"pages or its page layout changed; see bad_pages/."
+            )
+        return False
+
+    for url, html in zip(urls, word_pages_html):
+        word_name = word_from_url(url)
+        outcome, word, attempts, error = await scrape_word(
+            executor, url, html, in_data=word_name in words_in_data
+        )
+        record(word_name, url, outcome, word, attempts, error)
+
+    # Entries in the existing data that Signbank's index no longer lists. Each
+    # one's page is asked for directly, so that an index that came back short
+    # cannot remove anything: an entry goes only when the word's own page says
+    # "not found" as well, on every attempt.
     missing_from_index = []
-    not_public_in_data = sorted(w for w in not_public if w in word_to_info)
     if index_pages is not None and args.existing_file:
         letters = tuple(
             letter.lower() for letter in args.letters or string.ascii_lowercase
@@ -535,6 +602,28 @@ async def main():
             if d["entry_in_english"].lower().startswith(letters)
             and d["entry_in_english"] not in in_index
         )
+        if len(missing_from_index) > MAX_GONE_PER_LETTER:
+            raise RuntimeError(
+                f"{len(missing_from_index)} existing entries are missing from "
+                f"Signbank's index for {args.letters}, more than the "
+                f"{MAX_GONE_PER_LETTER} that could be real removals. The index "
+                f"most likely came back short."
+            )
+        for word_name in missing_from_index:
+            url = WORDS_PAGE_BASE + quote(word_name) + "-1.html"
+            html = (await get_pages_html(executor, [url]))[0]
+            outcome, word, attempts, error = await scrape_word(
+                executor, url, html, in_data=True
+            )
+            if record(word_name, url, outcome, word, attempts, error):
+                unlisted_but_shown.append(word_name)
+
+    # Take out what Signbank no longer has: words it has dropped, and words it
+    # still lists but has stopped showing the public (made a variant of another
+    # sign, or tagged crude). They leave the data file and so show up as
+    # removals in the data-update pull request.
+    for word_name in removed:
+        del word_to_info[word_name]
 
     stats = {
         "letters": args.letters,
@@ -544,27 +633,22 @@ async def main():
         "sub_entries_parsed": sub_entries_parsed,
         "recovered_on_retry": recovered,
         "not_public": sorted(not_public),
-        "not_public_in_data": not_public_in_data,
         "failed": failed,
-        "missing_from_index": missing_from_index,
+        "removed": sorted(removed),
+        "unlisted_but_shown": unlisted_but_shown,
     }
     LOG.info(
         f"Scraped {entries_parsed} of {len(urls)} listed words"
         + (f" over {index_pages} index pages" if index_pages is not None else "")
         + f": {len(not_public)} not shown by Signbank, {len(failed)} failed, "
-        f"{len(recovered)} needed a second fetch, {len(missing_from_index)} "
-        f"existing entries not in the index"
+        f"{len(recovered)} needed a second fetch, {len(removed)} removed"
     )
-    if missing_from_index:
+    if removed:
+        LOG.warning(f"Removed because Signbank no longer has them: {sorted(removed)}")
+    if unlisted_but_shown:
         LOG.warning(
-            f"In the existing data but not in Signbank's index: {missing_from_index}"
-        )
-    if len(missing_from_index) > MAX_MISSING_FROM_INDEX_PER_LETTER:
-        raise RuntimeError(
-            f"{len(missing_from_index)} existing entries are missing from "
-            f"Signbank's index for {args.letters}, more than the "
-            f"{MAX_MISSING_FROM_INDEX_PER_LETTER} that could be real removals. "
-            f"The index most likely came back short."
+            f"Not in Signbank's index but their pages are still there, so "
+            f"kept: {unlisted_but_shown}"
         )
 
     # Attach category data.

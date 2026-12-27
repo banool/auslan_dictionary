@@ -31,10 +31,10 @@ MAX_FAILED_PAGES = 20
 # Words Signbank lists but does not show. A jump means word pages have stopped
 # answering at the addresses the index gives, not that 100 signs were hidden.
 MAX_NOT_PUBLIC = 100
-# Entries in the data that Signbank no longer lists or no longer shows. A few
-# can be real removals, which someone should then take out of the data; many
-# mean the index came back short.
-MAX_GONE_FROM_SIGNBANK = 25
+# Entries taken out of the data because Signbank no longer has them. A few in a
+# week is Signbank editing its dictionary; many means something is answering
+# "not found" for words that are there, and the output is not to be trusted.
+MAX_REMOVED = 25
 
 
 def parse_args():
@@ -61,7 +61,8 @@ def main():
     recovered = []
     not_public = []
     failed = []
-    gone = []
+    removed = []
+    unlisted_but_shown = []
     letters_missing = []
 
     for letter in args.letters:
@@ -75,7 +76,8 @@ def main():
         recovered += stats["recovered_on_retry"]
         not_public += stats["not_public"]
         failed += stats["failed"]
-        gone += stats["missing_from_index"] + stats["not_public_in_data"]
+        removed += stats["removed"]
+        unlisted_but_shown += stats["unlisted_but_shown"]
 
     problems = []
     if letters_missing:
@@ -95,10 +97,11 @@ def main():
             f"(limit {MAX_NOT_PUBLIC}; it was 29 every week in late 2026). Word "
             f"pages have probably stopped answering at the addresses the index gives."
         )
-    if len(gone) > MAX_GONE_FROM_SIGNBANK:
+    if len(removed) > MAX_REMOVED:
         problems.append(
-            f"{len(gone)} entries in the data are not on Signbank any more "
-            f"(limit {MAX_GONE_FROM_SIGNBANK}). The index most likely came back short."
+            f"{len(removed)} entries were removed because Signbank no longer "
+            f"has them (limit {MAX_REMOVED}). That many in one week is more "
+            f"likely the site misbehaving than real removals."
         )
 
     rows = [
@@ -115,19 +118,23 @@ def main():
         ("Listed by Signbank but not shown to the public", f"{len(not_public):,}"),
         ("Word pages that needed fetching again", f"{len(recovered):,}"),
         ("Word pages that never parsed", f"{len(failed):,}"),
-        ("Entries in the data that Signbank no longer has", f"{len(gone):,}"),
+        ("Entries removed because Signbank no longer has them", f"{len(removed):,}"),
     ]
     notes = []
+    if removed:
+        notes.append(
+            "Removed because Signbank no longer has them (check these in the "
+            "data-update pull request): " + ", ".join(removed[:40])
+        )
     if failed:
         notes.append(
             "Never parsed, so these entries are the old ones this week: "
             + ", ".join(f["url"].rsplit("/", 1)[-1] for f in failed[:40])
         )
-    if gone:
+    if unlisted_but_shown:
         notes.append(
-            "In the data but no longer on Signbank (the scrape never removes an "
-            "entry, so take them out by hand if Signbank really dropped them): "
-            + ", ".join(gone[:40])
+            "No longer in Signbank's index although their pages are still "
+            "there, so kept: " + ", ".join(unlisted_but_shown[:40])
         )
 
     print()
@@ -159,6 +166,11 @@ def main():
             print(f"::error title=Scrape incomplete::{problem}")
         for note in notes:
             print(f"::warning title=Scrape::{note}")
+    # For the data-update pull request's description.
+    output_path = os.environ.get("GITHUB_OUTPUT")
+    if output_path:
+        with open(output_path, "a") as f:
+            f.write(f"removed={', '.join(removed)}\n")
 
     sys.exit(1 if problems else 0)
 

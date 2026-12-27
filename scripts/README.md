@@ -83,7 +83,7 @@ videos that 404 on the media host (see `filter_dead_media.py` below).
 
 ### Resume an Interrupted Scrape
 
-The scraper automatically saves progress after each letter. If interrupted, just run it again:
+The scraper automatically saves progress after each letter. If interrupted, or stopped at a letter that failed, just run it again:
 
 ```bash
 uv run ./incremental_scrape.sh
@@ -212,20 +212,29 @@ To operate it as a mirror, point a static file server at `<dest>` and replace `h
 
 ## Did the scrape cover the site?
 
-The scrape starts from the committed data and replaces each entry it manages to read, so anything it cannot read keeps its old entry. An incomplete scrape therefore looks the same as a week in which Signbank changed nothing, which is most weeks: the data did not change between June and December 2026. The summary at the end of `incremental_scrape.sh` is what tells them apart. It counts:
+The scrape starts from the committed data and replaces each entry it manages to read, so anything it cannot read keeps its old entry (only a word Signbank itself answers "not found" for is taken out, see below). An incomplete scrape therefore looks the same as a week in which Signbank changed nothing, which is most weeks: the data did not change between June and December 2026. The summary at the end of `incremental_scrape.sh` is what tells them apart. It counts:
 
-- **Letters scraped.** A letter that fails three attempts is skipped; the run then fails.
+- **Letters scraped.** The run stops and fails at the first letter that fails three attempts. Running `incremental_scrape.sh` again carries on from that letter.
 - **Index pages read and words in Signbank's index.** An index page that lists no words is fetched again, and the letter fails if it stays empty.
 - **Entries scraped.**
 - **Listed by Signbank but not shown to the public.** Signbank's search lists some keywords whose word page it then declines to show (see below). It was the same 29 words every week in late 2026. These are not errors. The run fails above 100, which would mean word pages have stopped answering at the addresses the index gives.
 - **Word pages that needed fetching again.** Signbank now and then answers 200 with something other than the page asked for (1 to 11 of about 12,350 pages a week in late 2026, different pages each week). Such a page is fetched up to four times.
-- **Word pages that never parsed.** The entry keeps its old data and the page's body is saved in `bad_pages/` (uploaded with the run as the `scrape-diagnostics` artifact). The run fails above 20.
-- **Entries in the data that Signbank no longer has.** The scrape never removes an entry, so a word Signbank drops stays in the data until someone takes it out. These are named in the summary. More than 10 under one letter fails that letter and more than 25 in all fails the run, because that many at once means the index came back short.
+- **Word pages that never parsed.** The entry keeps its old data and the page's body is saved in `bad_pages/` (uploaded with the run as the `scrape-diagnostics` artifact). More than 20 under one letter fails that letter at once, and more than 20 in all fails the run.
+- **Entries removed because Signbank no longer has them.** See the next section.
+
+## When an entry is removed
+
+An entry leaves the data when Signbank no longer has the word: either it has dropped it, or it still lists it but has stopped showing it to the public (the sign was made a variant of another, or tagged crude). The removal shows up in the weekly data-update pull request, which names the words in its description, so nothing goes without being looked at.
+
+The scrape removes an entry only when the word's own page answers "not found" on four fetches in a row. An index that leaves a word out is not enough: the word's page is then asked for directly, and if it is still there the entry is kept and the summary says so. A page that comes back as anything else (an error, the wrong page) never removes anything. More than 10 removals under one letter fails the letter with nothing removed, and more than 25 in all fails the run, because that many at once is the site misbehaving and not Signbank editing its dictionary.
+
+In the app, saved videos of a removed word stay in people's lists but are hidden while the word is not in the data, and show again if it comes back.
 
 ## How Signbank works
 
 Signbank is open source, and reading it answers most questions about odd scraper behaviour faster than probing the site: [signbank-dictionary](https://github.com/stevecassidy/signbank-dictionary) (the dictionary's views and templates), [signbank-video](https://github.com/stevecassidy/signbank-video) (the video player) and [signbank-modular](https://github.com/stevecassidy/signbank-modular) (the site that ties them together). The public repositories were last changed in January 2022, so check anything that matters against the live pages. What the scraper relies on, from `dictionary/views.py` and the templates:
 
+- **The address.** The site is served from `https://auslan.org.au`; `www.` and plain `http` redirect to it, which costs a request each time, so the scripts use the address directly and warn if they are redirected to another host.
 - **The index.** `/dictionary/search/?query=a&page=1` lists keywords that start with the query, case ignored, 49 to a page, and only those with at least one published sign. Each links to `/dictionary/words/<keyword>-1.html`.
 - **Word pages.** `/dictionary/words/<keyword>-<n>.html` is the nth sign for a keyword. The buttons at the top right link to the keyword's other signs, which is how sub-entries are found.
 - **Words that are listed but not shown.** The word page leaves out signs that are variants of another sign and, for visitors who are not signed in, signs tagged as crude. A keyword with nothing left answers 404. The site turns that into a redirect to the same address with a `/` on the end, which serves a "page not found" body with a 200. That trailing slash is how the scraper recognises them.
@@ -254,6 +263,8 @@ auslan.org.au did not answer. Check it from a browser; if it is down there too, 
 The summary on the run's page says which limit was passed, and the `scrape-diagnostics` artifact holds the per-letter counts and any saved bad pages. Many pages that never parsed with the site otherwise up usually means the page layout changed: compare a saved page with what `parse_information` and `parse_subpage` look for.
 
 ### Scrape keeps failing on a specific letter
+
+The run stops at that letter. Its last lines say why: an index page that stayed empty, too many pages that never parsed, or too many entries that Signbank suddenly answers "not found" for.
 
 Try running just that letter with more debug output:
 

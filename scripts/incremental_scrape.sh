@@ -78,6 +78,7 @@ FAILED_LETTERS=""
 # The letters this run is answerable for: all of them, or with --from the
 # ones from that letter on.
 EXPECTED_LETTERS=""
+STOPPED_AT=""
 
 for l in {a..z}; do
     # Skip if we should start from a specific letter.
@@ -129,11 +130,25 @@ for l in {a..z}; do
     done
 
     if [ "$SUCCESS" = false ]; then
-        echo "WARNING: All attempts failed for letter $l, continuing to next letter..."
+        # The run fails whenever a letter is missing, so going on to the other
+        # letters would only put load on Signbank for a result that is thrown
+        # away. Run this script again to pick up from this letter.
+        echo "ERROR: All attempts failed for letter $l, stopping here."
         TOTAL_FAILED=$((TOTAL_FAILED + 1))
         FAILED_LETTERS="${FAILED_LETTERS} $l"
+        STOPPED_AT="$l"
+        break
     fi
 done
+
+# The letters after the one that failed were never tried.
+if [ -n "$STOPPED_AT" ]; then
+    for l in {a..z}; do
+        if [[ "$l" > "$STOPPED_AT" ]]; then
+            EXPECTED_LETTERS="${EXPECTED_LETTERS} $l"
+        fi
+    done
+fi
 
 echo ""
 echo "========================================"
@@ -145,8 +160,8 @@ echo "Failed letters: $TOTAL_FAILED"
 if [ -n "$FAILED_LETTERS" ]; then
     echo "Letters that failed:$FAILED_LETTERS"
     echo ""
-    echo "You can retry failed letters with:"
-    echo "  uv run ./incremental_scrape.sh --from <letter>"
+    echo "To carry on from there once the cause is dealt with:"
+    echo "  uv run ./incremental_scrape.sh"
 fi
 
 # Copy final result to expected output file.
