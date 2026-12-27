@@ -35,7 +35,39 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # A separate job, so that when Signbank itself is down the failure email names
+  # this job and the scrape shows as skipped. Without it the scrape spent 28
+  # minutes retrying its first request and then failed with a traceback that
+  # reads like a scraper bug (27 Dec 2026, when their server was off the
+  # network). Nothing here is ours to fix in that case: the next weekly run
+  # picks up where this one could not. The app does not use the site at run
+  # time, so an outage only delays data updates.
+  reachable:
+    name: Signbank is up (fails when auslan.org.au is down)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check that auslan.org.au answers
+        run: |
+          # Six tries about half a minute apart, so a blip does not cost a week.
+          for attempt in 1 2 3 4 5 6; do
+            if code=$(curl -sS -L -o /dev/null --connect-timeout 20 --max-time 60 \
+              -w '%{http_code}' https://www.auslan.org.au/); then
+              if [ "$code" = "200" ]; then
+                echo "Signbank answered with HTTP 200 on attempt $attempt."
+                exit 0
+              fi
+              echo "Attempt $attempt: Signbank answered with HTTP $code."
+            else
+              echo "Attempt $attempt: no answer from Signbank."
+            fi
+            sleep 30
+          done
+          echo "::error title=Signbank is down::auslan.org.au did not answer with HTTP 200 in six tries. This is an outage on their side, not a scraper fault. The scrape was skipped and the next scheduled run will try again."
+          exit 1
+
   scrape:
+    needs: reachable
     runs-on: ubuntu-latest
     # The full a..z scrape is slow under the 0.1s/request rate limit against a
     # flaky source. GitHub-hosted runners hard-cap a job at 6h regardless of
