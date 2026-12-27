@@ -52,7 +52,7 @@ jobs:
           # Six tries about half a minute apart, so a blip does not cost a week.
           for attempt in 1 2 3 4 5 6; do
             if code=$(curl -sS -L -o /dev/null --connect-timeout 20 --max-time 60 \
-              -w '%{http_code}' https://www.auslan.org.au/); then
+              -w '%{http_code}' https://auslan.org.au/); then
               if [ "$code" = "200" ]; then
                 echo "Signbank answered with HTTP 200 on attempt $attempt."
                 exit 0
@@ -80,6 +80,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
 
       - name: Scrape Signbank (categories + a..z)
+        id: scrape
         working-directory: scripts
         # scrape.sh scrapes categories.json, walks a..z into all_letters.json,
         # then filters out videos that 404 on the media host
@@ -87,6 +88,12 @@ jobs:
         # week fails here instead of opening a PR). It (and
         # incremental_scrape.sh) require running under `uv run`, which sets $UV
         # and puts the venv python on PATH.
+        #
+        # The a..z walk ends with scrape_summary.py, which puts what was and was
+        # not scraped on this run's summary page and fails the step if the walk
+        # was incomplete. The walk builds on the committed data, so without that
+        # a week in which letters or pages could not be read would end as "no
+        # new data", the same as a week in which Signbank changed nothing.
         run: uv run bash scrape.sh
 
       - name: Verify removed media
@@ -109,6 +116,18 @@ jobs:
           path: scripts/media_filter_report/
           if-no-files-found: ignore
 
+      - name: Upload scrape diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          # What each letter's scrape counted, and the body of any page that
+          # came back as something other than the page asked for.
+          name: scrape-diagnostics
+          path: |
+            scripts/scrape_stats/
+            scripts/bad_pages/
+          if-no-files-found: ignore
+
       - name: Detect data changes
         id: detect
         working-directory: scripts
@@ -120,8 +139,10 @@ jobs:
           if diff -q all_letters.json ../assets/data/data.json > /dev/null; then
             echo "No new data; nothing to open a PR for."
             echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "**Data:** the same as what is committed, so no pull request." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "**Data:** differs from what is committed, so the data-update pull request is opened or updated." >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Move data into place
@@ -151,4 +172,6 @@ jobs:
 
             Check the diff for signs added, changed or removed. Opened by the
             **Scrape Signbank** workflow (`.github/workflows/scrape-signbank.yaml`).
+
+            ${{ steps.scrape.outputs.removed && format('**Entries removed because Signbank no longer has them:** {0}. Saved videos of a removed word stay in people''s lists but are hidden while the word is not in the data.', steps.scrape.outputs.removed) || 'No entries were removed.' }}
           labels: data_update

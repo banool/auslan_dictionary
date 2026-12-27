@@ -23,7 +23,8 @@ from retry import retry
 
 from common import LOG, load_url
 
-SITE_ROOT = "https://www.auslan.org.au"
+# The address Signbank serves from (www. redirects to it).
+SITE_ROOT = "https://auslan.org.au"
 # These should be lower case.
 IGNORED_CATEGORY_NAMES = ["all", "metalg", "people"]
 # The keys should be lower case.
