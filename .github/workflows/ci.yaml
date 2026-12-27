@@ -26,6 +26,7 @@ jobs:
     outputs:
       android: ${{ steps.filter.outputs.android }}
       data: ${{ steps.filter.outputs.data }}
+      scripts: ${{ steps.filter.outputs.scripts }}
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
@@ -38,6 +39,20 @@ jobs:
       env:
         ANDROID: ${{ steps.filter.outputs.android }}
         DATA: ${{ steps.filter.outputs.data }}
+
+  # The Signbank scraper's tests. They run the scrape against a stand-in for
+  # the site on localhost, so they need no network and do not touch Signbank.
+  test_scripts:
+    needs: [changes]
+    if: needs.changes.outputs.scripts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Test the scraper
+        working-directory: scripts
+        run: uv run python -m unittest test_scrape_signbank -v
 
   # Test-only: store uploads never happen from CI pushes — internal builds are
   # released on demand via the iOS/Android upload workflows (use the appci

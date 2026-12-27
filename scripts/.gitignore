@@ -11,3 +11,4 @@ scrape_progress.json
 .venv
 secrets.env
 bad_pages/
+scrape_stats/

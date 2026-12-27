@@ -32,21 +32,40 @@ videos, their own definitions, and so on.
 import argparse
 import asyncio
 import json
+import os
+import re
 import string
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import IntEnum
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
 from bs4 import BeautifulSoup
 
 from common import LOG, get_pages_html, strip_media_base
+from scrape_categories import describe_bad_response
 
-SITE_ROOT = "http://www.auslan.org.au"
+# SIGNBANK_SITE_ROOT points the scraper at a local stand-in for the site
+# (test_scrape_signbank.py); nothing else sets it.
+SITE_ROOT = os.environ.get("SIGNBANK_SITE_ROOT", "http://www.auslan.org.au")
 LETTER_PAGE_TEMPLATE = SITE_ROOT + "/dictionary/search/?query={letter}&page={page}"
 
-# Words to ignore because the page isn't actually there.
-WORDS_PAGE_BASE = r"http://www.auslan.org.au/dictionary/words/"
+WORDS_PAGE_BASE = SITE_ROOT + "/dictionary/words/"
+
+# Signbank now and then answers 200 with a page that is not the one asked for
+# (between 1 and 11 of about 12,350 word pages a week in late 2026, different
+# pages each week). Such a page is fetched again, this many times in all, with
+# a pause of BAD_PAGE_RETRY_DELAY seconds times the attempt number in between.
+BAD_PAGE_ATTEMPTS = 4
+BAD_PAGE_RETRY_DELAY = float(os.environ.get("SIGNBANK_BAD_PAGE_RETRY_DELAY", "5"))
+
+# More entries than this that are in the existing data under a letter but not
+# in Signbank's index for it means the index came back short (a missing results
+# page, a page count read wrong), not that Signbank dropped that many words:
+# its index did not change by one word between October and December 2026. The
+# letter fails, and incremental_scrape.sh tries it again.
+MAX_MISSING_FROM_INDEX_PER_LETTER = 10
 
 
 # IMPORTANT:
@@ -139,8 +158,11 @@ class SubEntry:
         }
 
 
-async def get_word_page_urls(executor, letters=None) -> List[str]:
+async def get_word_page_urls(executor, letters=None) -> Tuple[List[str], int]:
     """
+    Returns the URLs of the word pages Signbank's index lists for these
+    letters, and how many index pages they came from.
+
     This scrapes the site pretty much like this:
 
     words_urls = []
@@ -156,7 +178,7 @@ async def get_word_page_urls(executor, letters=None) -> List[str]:
     first_letter_pages_urls = [
         LETTER_PAGE_TEMPLATE.format(letter=letter, page=1) for letter in letters
     ]
-    first_letter_pages_html = await get_pages_html(executor, first_letter_pages_urls)
+    first_letter_pages_html = await get_index_pages(executor, first_letter_pages_urls)
 
     # Count how many pages there are for each letter.
     letters_to_num_pages = {}
@@ -184,20 +206,77 @@ async def get_word_page_urls(executor, letters=None) -> List[str]:
 
     # Get the HTML for all of the letter pages.
     letter_pages_html = first_letter_pages_html
-    other_letter_pages_html = await get_pages_html(executor, other_letter_pages_urls)
+    other_letter_pages_html = await get_index_pages(executor, other_letter_pages_urls)
     letter_pages_html += other_letter_pages_html
 
     # Get the word URLs from all the letter pages' HTML.
     word_page_urls = []
     for html in letter_pages_html:
-        soup = BeautifulSoup(html.text, "html.parser")
-        url_suffixes = [
-            u["href"] for u in soup.find_all("a") if "dictionary/words/" in u["href"]
-        ]
-        full_urls = [SITE_ROOT + u for u in url_suffixes]
-        word_page_urls += full_urls
+        word_page_urls += word_urls_on_index_page(html)
 
-    return word_page_urls
+    return word_page_urls, len(letter_pages_html)
+
+
+def word_urls_on_index_page(html) -> List[str]:
+    soup = BeautifulSoup(html.text, "html.parser")
+    url_suffixes = [
+        u["href"]
+        for u in soup.find_all("a", href=True)
+        if "dictionary/words/" in u["href"]
+    ]
+    return [SITE_ROOT + u for u in url_suffixes]
+
+
+async def get_index_pages(executor, urls: List[str]) -> list:
+    """
+    Fetch search results pages, fetching again any that list no words. We only
+    ask for a letter's first page and the pages its own page count names, so
+    every one of them should list at least one word; one that does not is a bad
+    response, and taking it as it comes would leave a page of words (49 of
+    them) unvisited without a word in the log. Raises if a page stays empty.
+    """
+    pages = await get_pages_html(executor, urls)
+    for idx, url in enumerate(urls):
+        for attempt in range(1, BAD_PAGE_ATTEMPTS + 1):
+            if word_urls_on_index_page(pages[idx]):
+                break
+            if attempt == BAD_PAGE_ATTEMPTS:
+                query = re.search(r"query=(.*)&page=(\d+)", url)
+                slug = f"index_{query.group(1)}_page_{query.group(2)}" if query else url
+                raise RuntimeError(
+                    f"Index page {url} listed no words in {attempt} attempts. "
+                    + describe_bad_response(pages[idx], slug)
+                )
+            LOG.warning(
+                f"Index page {url} listed no words (attempt {attempt}), "
+                f"fetching it again"
+            )
+            await asyncio.sleep(BAD_PAGE_RETRY_DELAY * attempt)
+            pages[idx] = (await get_pages_html(executor, [url]))[0]
+    return pages
+
+
+def word_from_url(url: str) -> Optional[str]:
+    """The word a word page URL is for, e.g. "hay fever" for
+    .../dictionary/words/hay%20fever-1.html. This is the word's
+    entry_in_english: it held for all 8,681 entries in December 2026."""
+    match = re.search(r"/dictionary/words/(.*)-\d+\.html/?$", url)
+    return unquote(match.group(1)) if match else None
+
+
+def is_not_public(html) -> bool:
+    """
+    Whether this response is Signbank declining to show a word it lists.
+
+    Its search lists every keyword that has a published sign, but the word page
+    leaves out signs that are variants of another sign and, for visitors who
+    are not signed in, signs tagged crude. A keyword with nothing left answers
+    404, which the site turns into a redirect to the same address with a slash
+    on the end and a "page not found" body sent with a 200. There is nothing to
+    scrape there and asking again does not change it (the same 29 words every
+    week in late 2026).
+    """
+    return html.url.endswith(".html/")
 
 
 def parse_definition(definition_div_html) -> Dict[str, List[str]]:
@@ -217,14 +296,34 @@ def parse_definition(definition_div_html) -> Dict[str, List[str]]:
     return {heading: definitions}
 
 
+class BadWordPage(Exception):
+    """A response that does not parse as a word page. Carries the response, so
+    the body that was at fault (the word's first page or one of its later
+    ones) can be saved for a look."""
+
+    def __init__(self, response, cause: Exception):
+        super().__init__(f"{cause!r} on {response.url}")
+        self.response = response
+
+
+def parse_subpage_or_raise(html, word_str) -> "SubEntry":
+    try:
+        return parse_subpage(html, word_str)
+    except Exception as e:
+        raise BadWordPage(html, e) from e
+
+
 async def parse_information(executor, html) -> Entry:
     soup = BeautifulSoup(html.text, "html.parser")
 
     # Get the word
-    word = soup.find_all("em")[0].string
+    try:
+        word = soup.find_all("em")[0].string
+    except IndexError as e:
+        raise BadWordPage(html, e) from e
 
     # Get the SubWord for this first page
-    first_subword = parse_subpage(html, word)
+    first_subword = parse_subpage_or_raise(html, word)
     sub_entries = [first_subword]
 
     # Get links to the subpages
@@ -239,7 +338,9 @@ async def parse_information(executor, html) -> Entry:
         sub_entries_html = []
 
     # Pull subwords information from them
-    additional_subwords = [parse_subpage(html, word) for html in sub_entries_html]
+    additional_subwords = [
+        parse_subpage_or_raise(html, word) for html in sub_entries_html
+    ]
     sub_entries += additional_subwords
 
     return Entry(
@@ -318,6 +419,11 @@ def parse_args():
     output_args.add_argument("--output-file")
     output_args.add_argument("--stdout", action="store_true")
     parser.add_argument("--existing-file", help="Start with this file as the base")
+    parser.add_argument(
+        "--stats-file",
+        help="Write counts of what was scraped, and what could not be, to this "
+        "file as JSON (read by scrape_summary.py)",
+    )
     parser.add_argument("--num-workers", type=int, default=8)
     return parser.parse_args()
 
@@ -355,31 +461,111 @@ async def main():
     executor = ThreadPoolExecutor(max_workers=args.num_workers)
 
     # Get the URLs for all the word pages.
+    index_pages = None
     if args.urls:
         urls = args.urls
     elif args.urls_file:
         with open(args.urls_file, "r") as f:
             urls = f.read().splitlines()
     else:
-        urls = await get_word_page_urls(executor, letters=args.letters)
+        urls, index_pages = await get_word_page_urls(executor, letters=args.letters)
 
     # Get the HTML for each of the word pages.
     word_pages_html = await get_pages_html(executor, urls)
 
-    # Parse the information in each of the pages.
-    for html in word_pages_html:
-        try:
-            word = await parse_information(executor, html)
-        except Exception as e:
-            # Some of the URLs we get are not valid (e.g. end with .html/) and lead to
-            # a 404 page (which annoyingly actually returns a 200). Just ignoring this
-            # case is simplest for now. Unfortunately it seems like their index pages
-            # are not generated atomically based on the actual data. Ideally one day
-            # they just give us a dump.
-            LOG.warning(f"Failed to parse information for {html.url}: {e}")
+    # Parse the information in each of the pages. Whatever cannot be parsed
+    # keeps the entry it has in the existing data, so each kind is counted: a
+    # run in which most pages failed would otherwise report "no new data".
+    entries_parsed = 0
+    sub_entries_parsed = 0
+    recovered = []
+    not_public = []
+    failed = []
+    for url, html in zip(urls, word_pages_html):
+        word = None
+        for attempt in range(1, BAD_PAGE_ATTEMPTS + 1):
+            try:
+                word = await parse_information(executor, html)
+                break
+            except Exception as e:
+                if is_not_public(html):
+                    LOG.debug(f"Signbank lists {url} but does not show it")
+                    not_public.append(word_from_url(url) or url)
+                    break
+                if attempt == BAD_PAGE_ATTEMPTS:
+                    diagnostics = ""
+                    if isinstance(e, BadWordPage):
+                        diagnostics = " " + describe_bad_response(
+                            e.response, f"word_{word_from_url(e.response.url)}"
+                        )
+                    LOG.warning(
+                        f"Failed to parse information for {url} in {attempt} "
+                        f"attempts: {e}.{diagnostics}"
+                    )
+                    failed.append({"url": url, "error": str(e)})
+                    break
+                LOG.warning(
+                    f"Failed to parse information for {url} (attempt "
+                    f"{attempt}): {e}, fetching it again"
+                )
+                await asyncio.sleep(BAD_PAGE_RETRY_DELAY * attempt)
+                html = (await get_pages_html(executor, [url]))[0]
+        if word is None:
             continue
+        if attempt > 1:
+            recovered.append(url)
+        entries_parsed += 1
+        sub_entries_parsed += len(word.sub_entries)
         word_dict = word.get_dict()
         word_to_info.update(word_dict)
+
+    # What the existing data holds that this scrape did not see. Entries are
+    # never removed here (a word Signbank has dropped stays until someone takes
+    # it out), so they are at least named.
+    missing_from_index = []
+    not_public_in_data = sorted(w for w in not_public if w in word_to_info)
+    if index_pages is not None and args.existing_file:
+        letters = tuple(
+            letter.lower() for letter in args.letters or string.ascii_lowercase
+        )
+        in_index = {word_from_url(url) for url in urls}
+        missing_from_index = sorted(
+            d["entry_in_english"]
+            for d in existing_data["data"]
+            if d["entry_in_english"].lower().startswith(letters)
+            and d["entry_in_english"] not in in_index
+        )
+
+    stats = {
+        "letters": args.letters,
+        "index_pages": index_pages,
+        "index_words": len(urls),
+        "entries_parsed": entries_parsed,
+        "sub_entries_parsed": sub_entries_parsed,
+        "recovered_on_retry": recovered,
+        "not_public": sorted(not_public),
+        "not_public_in_data": not_public_in_data,
+        "failed": failed,
+        "missing_from_index": missing_from_index,
+    }
+    LOG.info(
+        f"Scraped {entries_parsed} of {len(urls)} listed words"
+        + (f" over {index_pages} index pages" if index_pages is not None else "")
+        + f": {len(not_public)} not shown by Signbank, {len(failed)} failed, "
+        f"{len(recovered)} needed a second fetch, {len(missing_from_index)} "
+        f"existing entries not in the index"
+    )
+    if missing_from_index:
+        LOG.warning(
+            f"In the existing data but not in Signbank's index: {missing_from_index}"
+        )
+    if len(missing_from_index) > MAX_MISSING_FROM_INDEX_PER_LETTER:
+        raise RuntimeError(
+            f"{len(missing_from_index)} existing entries are missing from "
+            f"Signbank's index for {args.letters}, more than the "
+            f"{MAX_MISSING_FROM_INDEX_PER_LETTER} that could be real removals. "
+            f"The index most likely came back short."
+        )
 
     # Attach category data.
     for word, info in word_to_info.items():
@@ -406,6 +592,10 @@ async def main():
     else:
         with open(args.output_file, "w") as f:
             f.write(json_output)
+
+    if args.stats_file:
+        with open(args.stats_file, "w") as f:
+            json.dump(stats, f, indent=2)
 
 
 def main_wrapper():

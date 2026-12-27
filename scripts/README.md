@@ -19,6 +19,10 @@ rolling data-update PR (branch `automated/update-signbank-data`, label
 To trigger a run by hand: **Actions → Scrape Signbank → Run workflow**, or
 `gh workflow run scrape-signbank.yaml`.
 
+Each run's page carries a **Scrape summary**: how many index pages and words Signbank listed, how many entries were scraped, and what could not be (see "Did the scrape cover the site?" below). A run in which the walk was incomplete fails instead of reporting "no new data".
+
+The workflow's first job, "Signbank is up", asks auslan.org.au for its home page. If the site is down that job fails within a few minutes and the scrape is skipped. That is an outage on their side and there is nothing to fix here: the next weekly run tries again, and the app does not use the site at run time.
+
 > This previously ran as a weekly CronJob on the home k8s cluster
 > (`server-platform`, now disabled) via `create_data_update_pr.sh`. That script
 > is kept below for reference / local use, but the workflow no longer calls it —
@@ -132,6 +136,18 @@ uv run python scrape_signbank.py -d \
     --output-file output.json
 ```
 
+### scrape_summary.py
+
+Adds up the per-letter counts that `scrape_signbank.py --stats-file` writes into `scrape_stats/`, prints the summary, and exits non-zero if the scrape was incomplete. `incremental_scrape.sh` runs it at the end.
+
+### test_scrape_signbank.py
+
+Runs the whole a to z scrape against a stand-in for Signbank on localhost, built from Signbank's own page templates, and checks that pages which come back wrong are fetched again and that an incomplete scrape fails. It needs no network and takes about a minute. CI runs it when anything under `scripts/` changes.
+
+```bash
+uv run python -m unittest test_scrape_signbank -v
+```
+
 ### filter_dead_media.py
 
 Removes videos that 404 on the media host from a scraped data file, pruning sub_entries/entries left empty. Run automatically as the final phase of `scrape.sh`, but works standalone on any v1-shaped file. A URL is only removed after `--dead-attempts` (default 5) authentic Swift 404s across rounds spaced `--recheck-delay` seconds apart; anything that never resolves to alive-or-dead fails the run rather than guessing. Writes full per-attempt evidence to `media_filter_report/report.json`.
@@ -194,17 +210,48 @@ Key behaviours:
 
 To operate it as a mirror, point a static file server at `<dest>` and replace `https://object-store.rc.nectar.org.au` with your mirror's host in the video URLs (the path after the host is unchanged). If `--dest` points inside the repo, add it to `.gitignore` so the multi-GB blob is never committed.
 
+## Did the scrape cover the site?
+
+The scrape starts from the committed data and replaces each entry it manages to read, so anything it cannot read keeps its old entry. An incomplete scrape therefore looks the same as a week in which Signbank changed nothing, which is most weeks: the data did not change between June and December 2026. The summary at the end of `incremental_scrape.sh` is what tells them apart. It counts:
+
+- **Letters scraped.** A letter that fails three attempts is skipped; the run then fails.
+- **Index pages read and words in Signbank's index.** An index page that lists no words is fetched again, and the letter fails if it stays empty.
+- **Entries scraped.**
+- **Listed by Signbank but not shown to the public.** Signbank's search lists some keywords whose word page it then declines to show (see below). It was the same 29 words every week in late 2026. These are not errors. The run fails above 100, which would mean word pages have stopped answering at the addresses the index gives.
+- **Word pages that needed fetching again.** Signbank now and then answers 200 with something other than the page asked for (1 to 11 of about 12,350 pages a week in late 2026, different pages each week). Such a page is fetched up to four times.
+- **Word pages that never parsed.** The entry keeps its old data and the page's body is saved in `bad_pages/` (uploaded with the run as the `scrape-diagnostics` artifact). The run fails above 20.
+- **Entries in the data that Signbank no longer has.** The scrape never removes an entry, so a word Signbank drops stays in the data until someone takes it out. These are named in the summary. More than 10 under one letter fails that letter and more than 25 in all fails the run, because that many at once means the index came back short.
+
+## How Signbank works
+
+Signbank is open source, and reading it answers most questions about odd scraper behaviour faster than probing the site: [signbank-dictionary](https://github.com/stevecassidy/signbank-dictionary) (the dictionary's views and templates), [signbank-video](https://github.com/stevecassidy/signbank-video) (the video player) and [signbank-modular](https://github.com/stevecassidy/signbank-modular) (the site that ties them together). The public repositories were last changed in January 2022, so check anything that matters against the live pages. What the scraper relies on, from `dictionary/views.py` and the templates:
+
+- **The index.** `/dictionary/search/?query=a&page=1` lists keywords that start with the query, case ignored, 49 to a page, and only those with at least one published sign. Each links to `/dictionary/words/<keyword>-1.html`.
+- **Word pages.** `/dictionary/words/<keyword>-<n>.html` is the nth sign for a keyword. The buttons at the top right link to the keyword's other signs, which is how sub-entries are found.
+- **Words that are listed but not shown.** The word page leaves out signs that are variants of another sign and, for visitors who are not signed in, signs tagged as crude. A keyword with nothing left answers 404. The site turns that into a redirect to the same address with a `/` on the end, which serves a "page not found" body with a 200. That trailing slash is how the scraper recognises them.
+- **Variants.** A sign's variants are shown on its page as thumbnails, each with its own video, and each opens `/dictionary/variant/<idgloss>.html` with that variant's own keywords, definitions and regions. The scraper takes every video on the page, so the videos after a sub-entry's first are its variants and its definitions signed in Auslan (in December 2026 about 2,200 and 1,300 of them); it does not read the variants' own pages, so a variant's regions are not recorded.
+- **Regions.** A sign has one map image per region it is used in, named `<Dialect>.png` or `<Dialect>-traditional.png`. The scraper reads only the first image and only knows the `-traditional` names, so a sign with several regions gets the first one only, and about 15 signs whose first map is a plain one get no regions (the "unexpected regions image" warnings).
+
 ## Progress Files
 
 The scraper creates several files to track progress:
 
 - `scrape_state.txt` - List of completed letters
 - `scrape_progress.json` - Current accumulated data
+- `scrape_stats/` - One file per completed letter with what was and was not scraped
 - `all_letters.json` - Final output (copy of progress when complete)
 
 These can be safely deleted to start fresh, or will be automatically managed by `--fresh`.
 
 ## Troubleshooting
+
+### The run failed at "Signbank is up"
+
+auslan.org.au did not answer. Check it from a browser; if it is down there too, wait for the next weekly run or start one by hand once it is back.
+
+### The run failed with "The scrape was incomplete"
+
+The summary on the run's page says which limit was passed, and the `scrape-diagnostics` artifact holds the per-letter counts and any saved bad pages. Many pages that never parsed with the site otherwise up usually means the page layout changed: compare a saved page with what `parse_information` and `parse_subpage` look for.
 
 ### Scrape keeps failing on a specific letter
 

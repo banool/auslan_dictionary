@@ -18,3 +18,8 @@ data:
   - *force
   - *ci
   - 'assets/**'
+
+scripts:
+  - *force
+  - 'scripts/**'
+  - '.github/workflows/ci.yaml'
