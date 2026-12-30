@@ -1,0 +1,16 @@
+name: Temporary PR permission check
+on:
+  push:
+    branches: [tmp-actions-pr-permission-check]
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api -X POST "repos/$GITHUB_REPOSITORY/pulls" -f title="Temporary check, closing straight away" -f head="$GITHUB_REF_NAME" -f base=master -F draft=true -f body="Checks that Actions can still open PRs now that PRs are limited to collaborators."
